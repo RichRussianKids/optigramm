@@ -51,12 +51,20 @@ jobs:
           echo "BUILD_NUMBER=$(echo $BUILD_NUMBER)" >> $GITHUB_ENV
           echo "APP_VERSION=$(echo $APP_VERSION)" >> $GITHUB_ENV
 
+          openssl pkcs12 -in build-system/fake-codesigning/certs/SelfSigned.p12 -passin pass: -nokeys -out /tmp/fake_cert.pem
+          openssl pkcs12 -in build-system/fake-codesigning/certs/SelfSigned.p12 -passin pass: -nocerts -nodes -out /tmp/fake_key.pem
+          for p in build-system/fake-codesigning/profiles/*.mobileprovision; do
+            security cms -D -i "$p" > /tmp/profile.plist
+            python3 -c 'import re,sys; s=open("/tmp/profile.plist").read(); s=re.sub(r"(<key>ExpirationDate</key>\s*<date>)[^<]+(</date>)", r"\g<1>2035-12-31T00:00:00Z\g<2>", s); open("/tmp/profile.plist","w").write(s)'
+            openssl smime -sign -nodetach -outform DER -signer /tmp/fake_cert.pem -inkey /tmp/fake_key.pem -in /tmp/profile.plist -out "$p"
+            security cms -D -i "$p" > /dev/null
+          done
+
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
           python3 -u build-system/Make/Make.py \
             --bazelUserRoot="$BAZEL_USER_ROOT" \
             --overrideXcodeVersion \
             build \
-            --disableProvisioningProfiles \
             --configurationPath="build-system/appstore-configuration.json" \
             --codesigningInformationPath=build-system/fake-codesigning \
             --configuration=release_arm64 \
