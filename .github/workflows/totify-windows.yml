@@ -1,0 +1,388 @@
+name: Totify Windows x64
+on:
+  push:
+    branches: [totify-windows-glass-9aa6420]
+    paths: ['.github/workflows/totify-windows.yml']
+permissions: {}
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - name: Check Windows Rust toolchain
+        shell: pwsh
+        run: |
+          rustc -Vv
+          cargo -V
+      - name: Apply floating panels, test geometry and build Rustify
+        shell: pwsh
+        run: |
+          & {
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:GITHUB_WORKSPACE 'Totify'
+          $out = Join-Path $dest 'Rustify.exe'
+          $rev = '9aa6420a62099f207c5e612c92250551fa1cdd3b'
+          $work = Join-Path $env:RUNNER_TEMP 'rustify'
+          [void][IO.Directory]::CreateDirectory($work)
+          $archive = Join-Path $work 'source.zip'
+          Invoke-WebRequest -Uri "https://github.com/Davidonchik/rustify/archive/$rev.zip" -OutFile $archive
+          $source = Join-Path $work 'src'
+          Expand-Archive -LiteralPath $archive -DestinationPath $source
+          $dirs = @(Get-ChildItem -LiteralPath $source -Directory)
+          if ($dirs.Count -ne 1) { throw 'Expected a single project directory.' }
+          $root = $dirs[0].FullName
+          $patch = @'
+          @@FILE vendor/rust-glass/src/gpu/mod.rs aa6ade9fae2297e57c0b3cf5bb14a8d328a2088c
+          @@EDIT 1000 1000
+                      pipe("present", &blur_pl, &blur_mod, ("vs", if acrylic { "present_acrylic" } else { "present" }), TriangleList, output, None, &[]);
+          @@EDIT 843 843
+                  let mut source = include_str!("blur.wgsl").to_owned();
+                  if acrylic {
+                      source.push_str(r#"
+          @fragment
+          fn present_acrylic(in: VOut) -> @location(0) vec4f {
+              let c = textureLoad(src, vec2i(in.pos.xy), 0).rgb;
+              let peak = max(c.r, max(c.g, c.b));
+              let chroma = peak - min(c.r, min(c.g, c.b));
+              // Keep highlights, text and saturated art opaque. DWM supplies the desktop.
+              let opacity = mix(0.61, 1.0, smoothstep(0.17, 0.43, peak + chroma * 1.5));
+              let d = fract(52.9829189 * fract(dot(in.pos.xy, vec2f(0.06711056, 0.00583715)))) - 0.5;
+              return vec4f(clamp(c + d / 255.0, vec3f(0.), vec3f(1.)) * opacity, opacity);
+          }
+          "#);
+                  }
+                  let blur_mod = module("blur", source);
+          @@EDIT 830 830
+              pub fn new(gpu: &Gpu, output: wgpu::TextureFormat) -> Self {
+                  Self::new_for_window(gpu, output, false)
+              }
+
+              pub(crate) fn new_for_window(gpu: &Gpu, output: wgpu::TextureFormat, acrylic: bool) -> Self {
+          @@EDIT 57 57
+                  desc.backends = backends;
+                  #[cfg(windows)]
+                  if std::env::var_os("TOTIFY_OPAQUE").is_none() {
+                      desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+                  }
+          @@FILE vendor/rust-glass/src/app.rs 2b75acee988116a47a46fc4e5cb494f0e476aa74
+          @@EDIT 433 433
+                  let renderer = (!cpu).then(|| Renderer::new_for_window(&gpu, format, acrylic));
+          @@EDIT 428 428
+                  let cpu = cfg!(windows) && self.ctx.paint.software;
+                  #[cfg(windows)]
+                  let acrylic = !cpu && !self.app.decorations()
+                      && info.backend == wgpu::Backend::Dx12
+                      && std::env::var_os("TOTIFY_OPAQUE").is_none()
+                      && caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+                      && desktop_acrylic(&window);
+                  #[cfg(not(windows))]
+                  let acrylic = false;
+                  if acrylic { config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied; }
+          @@EDIT 328 328
+          #[cfg(windows)]
+          fn desktop_acrylic(window: &Window) -> bool {
+              use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+              let Ok(handle) = window.window_handle() else { return false };
+              let RawWindowHandle::Win32(raw) = handle.as_raw() else { return false };
+              #[link(name = "dwmapi")]
+              unsafe extern "system" {
+                  fn DwmSetWindowAttribute(h: isize, attr: u32, data: *const i32, len: u32) -> i32;
+                  fn DwmExtendFrameIntoClientArea(h: isize, margins: *const i32) -> i32;
+              }
+              let h = raw.hwnd.get();
+              unsafe {
+                  let _ = DwmSetWindowAttribute(h, 20, &1, 4);
+                  if DwmSetWindowAttribute(h, 38, &3, 4) < 0 { return false; }
+                  if DwmExtendFrameIntoClientArea(h, [-1i32; 4].as_ptr()) < 0 {
+                      let _ = DwmSetWindowAttribute(h, 38, &1, 4);
+                      return false;
+                  }
+              }
+              true
+          }
+
+          impl<A: App> Host<A> {
+          @@FILE crates/rustify/src/model.rs 076011e898d6a2f776b377f857601a807a908937
+          @@EDIT 330 330
+          pub struct View {
+              pub islands: Option<[Rect; 3]>,
+          @@FILE crates/rustify/src/main.rs 6175651be6f0623e98a6169b495a49b99b424ad6
+          @@EDIT 426 427
+                  if let Some(w) = &self.window {
+                      #[cfg(windows)]
+                      chrome::islands(w, self.desk.as_ref().and_then(|d| d.v.islands));
+                      chrome::controls(ctx, w)
+          @@EDIT 423 423
+                      background(ctx, self.glow.unwrap(), 0x5f9286);
+          @@FILE crates/rustify/src/session.rs f37d964f471ca5637fd281a692722e19fbe21e94
+          @@EDIT 130 130
+                  if cfg!(all(windows, not(test))) { extra.compact = true; }
+                  let language_first = extra.language.is_none();
+          @@FILE crates/rustify/src/ui_kit.rs 3a3c00c00387c158e68946d4a39cd45063ddc154
+          @@EDIT 67 68
+                      Color::hex(0xe3ffe9),
+                      Color::hex(0x67d79c),
+          @@EDIT 41 43
+              let top = theme.bg_top.unwrap_or(Color::hex(0x34302e));
+              let bottom = theme.bg_bottom.unwrap_or(Color::hex(0x171719));
+              let glow_col = theme.bg_glow.unwrap_or_else(|| c.fade(0.14));
+          @@EDIT 3 8
+          pub const WHITE: Color = Color::hex(0xfffdf7);
+          pub const MUTED: Color = Color::hex(0xd3cfc9);
+          pub const FAINT: Color = Color::hex(0xb6b1ad);
+          pub const ACCENT: Color = Color::hex(0x96edb2);
+          pub const INK: Color = Color::hex(0x11291e);
+          pub const PINK: Color = Color::hex(0xff9d9d);
+          @@FILE crates/rustify/src/shell.rs 5c7eed18814bcf5a860f62a7a5ede9a95ca2d1f1
+          @@EDIT 780 780
+                      if ui.ctx.screen.width() >= 1010. {
+                          self.extra.compact = false
+                      } else {
+                          self.go(Route::library())
+                      }
+          @@EDIT 776 776
+                  } else if hit(ui, "expand-side", rect(x, y, w, 48.), if expandable { tr("Expand sidebar") } else { tr("Your Library") })
+          @@EDIT 747 747
+                  let a = ui.available();
+                  let expandable = ui.ctx.screen.width() >= 1010.;
+          @@EDIT 441 442
+                  let limit = self.v.islands.map_or(16., |p| p[0].left() + 12.);
+                  let pw = search.width().max(540.).min((screen_w - limit - 16.).max(260.));
+                  let px = (search.center().x - pw * 0.5).clamp(limit, (screen_w - 16. - pw).max(limit));
+          @@EDIT 403 403
+                  self.search_history(ctx, floor);
+          @@EDIT 400 400
+                      let area = rect(w - 16. - pw + (1. - pane) * 44., y, pw, floor - y - 10.);
+          @@EDIT 395 395
+                      let full = rect(16., top, w - 32., floor - top);
+          @@EDIT 190 192
+                  let floor = bar.top() - 18.;
+                  let room = floor - top;
+                  let sh = room.min(540. + (room - 540.).max(0.) * (1. - fold));
+                  let side = rect(0., top + (room - sh) * 0.5, sw, sh);
+                  let left = side.right() + 38.;
+                  let main = rect(left, top + 59., w - left - 22., floor - top - 75.);
+                  let panes = floating_geometry(w, side, bar, self.v.expanded);
+                  let workspace = panes[0];
+                  self.v.islands = if self.v.fullscreen || !cfg!(windows) {
+                      None
+                  } else {
+                      ctx.background().stroke(workspace.shrink(0.7), 27., 1., Color::white(0.19));
+                      Some(panes)
+                  };
+          @@EDIT 184 185
+                  let bw = (w - 32.).min(1090.);
+                  let bar = rect((w - bw) * 0.5, h - 94., bw, 94.);
+          @@EDIT 170 175
+                  if cfg!(windows) && !self.v.fullscreen && !self.v.expanded {
+                      let theme = css::active();
+                      let mut bg = ctx.background();
+                      bg.gradient(a, 0., theme.bg_top.unwrap_or(Color::hex(0x342f2c)),
+                          theme.bg_bottom.unwrap_or(Color::hex(0x18191a)), vec2(0.4, 1.));
+                  } else {
+                  self.art.wallpaper(
+                      ctx,
+                      wall.filter(|_| !self.extra.plain),
+                      g,
+                      hint.or(color).unwrap_or(0x9a60ac),
+                  );
+                  }
+          @@EDIT 2 2
+          use menus::Menu;
+
+          fn floating_geometry(width: f32, side: Rect, bar: Rect, expanded: bool) -> [Rect; 3] {
+              let x = if expanded { 0. } else { side.right() + 18. };
+              let work = rect(x, 0., width - x, bar.top() - 18.);
+              [work, if expanded { work } else { side }, bar]
+          }
+
+          #[cfg(test)]
+          mod floating_tests {
+              use super::*;
+              #[test]
+              fn spacing_survives_fractional_dpi() {
+                  for (w, h) in [(760.0_f32,540.0_f32),(1010.,640.),(1340.,844.),(1920.,1080.)] {
+                      for sw in [68.,128.,216.,284.] {
+                          let bw = (w-32.).min(1090.);
+                          let bar = rect((w-bw)/2.,h-94.,bw,94.);
+                          let side = rect(0.,42.,sw,bar.top()-60.);
+                          let [body, rail, dock] = floating_geometry(w,side,bar,false);
+                          assert_eq!(body.right(),w);
+                          assert_eq!(dock.bottom(),h);
+                          for dpi in [1.0_f32,1.25,1.5,1.75,2.,2.5] {
+                              let px = |n:f32| (dpi*n).round() as i32;
+                              assert!(px(body.left()) - px(rail.right()) >= 18);
+                              assert!(px(dock.top()) - px(body.bottom()) >= 18);
+                          }
+                          assert_eq!(floating_geometry(w,side,bar,true)[0].left(),0.);
+                      }
+                  }
+              }
+          }
+          @@FILE crates/rustify/src/chrome.rs e9d15a751faba527f537750581a39f7211434f3d
+          @@EDIT 111 111
+                  rect(FRAME.with(|v| v.get().map_or(0., |r| r.left())) + 24., 7., 100., 26.),
+          @@EDIT 76 76
+                          let pane = FRAME.with(|v| v.get()).unwrap_or(rect(0., 0., w, h));
+                          let at_left = x >= pane.left() && x < pane.left() + 7.;
+                          let at_bottom = (y >= pane.bottom() - 7. && y <= pane.bottom()) || y > h - 7.;
+                          let edge = match (at_left, x > w - 7., y < 7., at_bottom) {
+          @@EDIT 24 24
+          }
+          #[cfg(windows)]
+          thread_local! {
+              static CLIP: std::cell::Cell<Option<(isize, [[i32; 5]; 3])>> = const { std::cell::Cell::new(None) };
+              static FRAME: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+          }
+
+          #[cfg(windows)]
+          pub fn islands(w: &Window, layout: Option<[Rect; 3]>) {
+              #[link(name = "gdi32")]
+              extern "system" {
+                  fn CreateRoundRectRgn(l:i32,t:i32,r:i32,b:i32,dx:i32,dy:i32) -> isize;
+                  fn CombineRgn(dest:isize,a:isize,b:isize,mode:i32) -> i32;
+                  fn DeleteObject(obj:isize) -> i32;
+              }
+              #[link(name = "user32")]
+              extern "system" { fn SetWindowRgn(hwnd:isize,rgn:isize,redraw:i32) -> i32; }
+              let Ok(handle) = w.window_handle() else { return };
+              let RawWindowHandle::Win32(raw) = handle.as_raw() else { return };
+              let h = raw.hwnd.get();
+              FRAME.with(|v| v.set(layout.map(|p| p[0])));
+              let Some(parts) = layout else {
+                  if CLIP.with(|v| v.take()).is_some() {
+                      unsafe { SetWindowRgn(h, 0, 1); }
+                  }
+                  return;
+              };
+              let scale = w.scale_factor() as f32;
+              let px = |x: f32| (x * scale).round() as i32;
+              let bounds: [[i32; 5]; 3] = std::array::from_fn(|i| {
+                  let p = parts[i];
+                  [px(p.left()), px(p.top()), px(p.right()), px(p.bottom()), px([54.,60.,66.][i])]
+              });
+              let key = Some((h, bounds));
+              if CLIP.with(|v| v.get()) == key { return; }
+              unsafe {
+                  let rounded = |[l,t,r,b,d]: [i32;5]| CreateRoundRectRgn(l,t,r+1,b+1,d,d);
+                  let region = rounded(bounds[0]);
+                  if region == 0 { return; }
+                  for i in [1,2] {
+                      if i == 1 && parts[1].left() == parts[0].left() { continue; }
+                      let piece = rounded(bounds[i]);
+                      if piece == 0 { DeleteObject(region); return; }
+                      let ok = CombineRgn(region, region, piece, 2);
+                      DeleteObject(piece);
+                      if ok == 0 { DeleteObject(region); return; }
+                  }
+                  // On success USER32 takes ownership. Rebuild only after layout changes.
+                  if SetWindowRgn(h, region, 1) == 0 { DeleteObject(region); }
+                  else { CLIP.with(|v| v.set(key)); }
+              }
+          }
+          @@FILE crates/rustify/src/menus.rs a9bdce00235270b594d26f925f8dc0909a207283
+          @@EDIT 1082 1082
+                      let screen = self.menu_screen(ctx).shrink(8.);
+          @@EDIT 1072 1072
+                          self.v.submenu_pos = self.submenu_pos(ctx, anchor, size);
+          @@EDIT 851 851
+                      Rect::from_min_size(self.v.submenu_pos, size).clamp_inside(self.menu_screen(ctx).shrink(8.))
+          @@EDIT 832 832
+                      Rect::from_min_size(self.v.menu_pos, vec2(w, h)).clamp_inside(self.menu_screen(ctx).shrink(12.))
+          @@EDIT 830 830
+                      Rect::from_center_size(self.menu_screen(ctx).center(), vec2(w, h))
+          @@EDIT 754 754
+                          Rect::from_min_size(self.v.submenu_pos, size).clamp_inside(self.menu_screen(ctx).shrink(8.))
+          @@EDIT 750 750
+                              .clamp_inside(self.menu_screen(ctx).shrink(12.))
+          @@EDIT 747 747
+                          Rect::from_center_size(self.menu_screen(ctx).center(), vec2(w, h))
+          @@EDIT 693 693
+                  let screen = self.menu_screen(ctx).shrink(10.);
+          @@EDIT 692 692
+              fn submenu_pos(&self, ctx: &Context, anchor: Rect, size: Vec2) -> Vec2 {
+          @@EDIT 687 687
+                          vec2(PICK_W, h.clamp(220., self.menu_screen(ctx).height() - 24.))
+          @@EDIT 635 635
+                      _ => (content + pad * 2. + 2.).clamp(62., self.menu_screen(ctx).height() - 24.),
+          @@EDIT 214 214
+          impl Desk {
+              fn menu_screen(&self, ctx: &Context) -> Rect {
+                  self.v.islands.map_or(ctx.screen, |panes| panes[0])
+              }
+          @@FILE crates/rustify/src/dj.rs e8c66f33a592eea186f2f6c975a808bd7fefc5e2
+          @@EDIT 493 494
+                  let frame = self.v.islands.map_or(ctx.screen, |v| v[0]);
+                  let x = (home.center().x - w * 0.5).clamp(frame.left() + 12., (frame.right() - w - 12.).max(frame.left() + 12.));
+                  let target = rect(x, frame.bottom() - 12. - h, w, h);
+          '@
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          $lf = [string][char]10
+          $files = 0
+          $edits = 0
+          foreach ($part in ($patch.Replace([string][char]13,'') -split '(?m)^@@FILE ')) {
+              if (!$part.Trim()) { continue }
+              $chunks = $part.TrimEnd() -split '(?m)^@@EDIT '
+              $rel,$expected = $chunks[0].Trim() -split ' '
+              $path = Join-Path $root $rel
+              $raw = [IO.File]::ReadAllText($path).Replace([string][char]13,'')
+              $bytes = $utf8.GetBytes($raw)
+              $prefix = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)" + [char]0)
+              $sha = [Security.Cryptography.SHA1]::Create()
+              try {
+                  $digest = $sha.ComputeHash([byte[]]($prefix + $bytes))
+                  $actual = [BitConverter]::ToString($digest).Replace('-','').ToLowerInvariant()
+              } finally { $sha.Dispose() }
+              if ($actual -ne $expected) {
+                  throw "Different source revision in $rel. Expected $rev."
+              }
+              $lines = [Collections.Generic.List[string]]::new()
+              $lines.AddRange([string[]]($raw.Split([char]10)))
+              $limit = $lines.Count + 1
+              for ($i=1; $i -lt $chunks.Count; $i++) {
+                  $chunk = $chunks[$i].TrimEnd()
+                  $split = $chunk.IndexOf([char]10)
+                  if ($split -lt 1) { throw "Invalid patch for $rel" }
+                  $span = $chunk.Substring(0,$split).Split([char]32)
+                  $first = [int]$span[0]
+                  $last = [int]$span[1]
+                  if ($first -lt 1 -or $last -lt $first -or $last -ge $limit) { throw "Overlapping edits in $rel" }
+                  $limit = $first
+                  $lines.RemoveRange($first-1, $last-$first+1)
+                  $lines.InsertRange($first-1, [string[]]($chunk.Substring($split+1).Split([char]10)))
+                  $edits++
+              }
+              [IO.File]::WriteAllText($path, ($lines -join $lf), $utf8)
+              $files++
+          }
+          if ($files -ne 10 -or $edits -ne 42) { throw 'Incomplete patch. Invalid revision.' }
+          $target = Join-Path $work 'target'
+          $triple = 'x86_64-pc-windows-msvc'
+          Push-Location -LiteralPath $root
+          try {
+              cargo.exe test --release --locked --target $triple --target-dir $target -p rustify --bin Rustify floating_tests
+              if ($LASTEXITCODE -ne 0) { throw "Tests failed. Project: $root" }
+              cargo.exe build --release --locked --target $triple --target-dir $target -p rustify --bin Rustify
+              if ($LASTEXITCODE -ne 0) { throw "Build failed. Project: $root" }
+              $binary = Join-Path $target "$triple\release\Rustify.exe"
+              $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
+              [void][IO.Directory]::CreateDirectory($dest)
+              Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $dest 'LICENSE.txt')
+              [IO.File]::Copy($binary, $out, $false)
+              if ((Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash -ne $hash) { throw 'Copy verification failed.' }
+              Write-Host "Built: $out" -ForegroundColor Green
+              Write-Host "SHA256: $hash"
+              "$hash  Rustify.exe" | Set-Content -Encoding ascii -LiteralPath (Join-Path $dest "SHA256SUMS.txt")
+          } finally { Pop-Location }
+          }
+      - name: Package portable Windows build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Totify-Windows-x64
+          path: Totify/
+          if-no-files-found: error
+          retention-days: 14
